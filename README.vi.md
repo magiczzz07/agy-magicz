@@ -4,9 +4,9 @@
 
 Bản dựng Antigravity độc lập dành riêng cho **MagicZ** (Windows x64, macOS Apple Silicon / Intel và Linux x64) với toàn bộ giao diện quản lý được Việt hóa, hỗ trợ thêm mô hình tương thích OpenAI, đăng nhập **MagicZ ChatGPT**, và chuyển đổi nhiều tài khoản Google / ChatGPT thủ công.
 
-Ứng dụng sử dụng định danh riêng (`com.local.agy-magicz`), thư mục dữ liệu riêng (`AGY MagicZ`), kho thông tin xác thực riêng (`agy-mgz-001`) và giao thức callback `agy-magicz://` nên hoàn toàn độc lập, không ghi đè lên cấu hình hay phiên làm việc của Antigravity gốc hoặc AGY Lab.
+Ứng dụng sử dụng định danh riêng (`com.local.agy-magicz`), thư mục dữ liệu riêng (`AGY MagicZ`), kho thông tin xác thực riêng (`agy-mgz-001`) và giao thức callback `agy-magicz://` nên hoàn toàn độc lập, không ghi đè lên cấu hình hay phiên làm việc của Antigravity gốc.
 
-> **Dự án không chính thức.** AGY MagicZ phát triển dựa trên mã nguồn mở [agy-lab](https://github.com/Fanch-hui/agy-lab) (MIT License), không liên kết với Google, Antigravity hay OpenAI. Kho mã nguồn chỉ chứa script dựng và phần mở rộng cục bộ — không phân phối tệp thực thi Antigravity, `app.asar` hay Electron dựng sẵn.
+> **Dự án không chính thức.** AGY MagicZ không liên kết với Google, Antigravity hay OpenAI. Kho mã nguồn chỉ chứa script dựng và phần mở rộng cục bộ — không phân phối tệp thực thi Antigravity, `app.asar` hay Electron dựng sẵn.
 
 ## Tính năng chính
 
@@ -47,6 +47,6 @@ python3 scripts/build_app.py --source /Applications/Antigravity.app
 python3 scripts/build_app.py --source build/source/Antigravity-x64
 ```
 
-## Ghi nhận nguồn
+## Giấy phép
 
-- Dựa trên dự án mã nguồn mở [agy-lab](https://github.com/Fanch-hui/agy-lab) của tác giả **Fanch-hui** (giấy phép MIT, xem [LICENSE](LICENSE)).
+Phát hành theo giấy phép **MIT** — xem [LICENSE](LICENSE).

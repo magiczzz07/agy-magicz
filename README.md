@@ -11,7 +11,7 @@ English | [Tiếng Việt](README.vi.md)
 **AGY MagicZ** is an isolated, locally built Antigravity distribution customized for **MagicZ** on **Windows x64**, **macOS (Apple Silicon & Intel)**, and **Linux x64**. It brings native **OpenAI-compatible third-party models**, **MagicZ ChatGPT** integration, **Orchestrator Planner/Executor routing**, **multi-account Google & ChatGPT switching**, and a **Vietnamese management UI**—all without touching or overwriting your original Antigravity installation.
 
 > [!WARNING]
-> **Unofficial Community Project.** AGY MagicZ is based on [agy-lab](https://github.com/Fanch-hui/agy-lab) (MIT License) and is not affiliated with Google, Antigravity, or OpenAI. This repository publishes only source code and local build scripts—no Antigravity executables, `app.asar`, icons, or prebuilt Electron archives are distributed. Build your copy locally from an official Antigravity installation you legitimately obtained, and review applicable Terms of Service before using experimental subscription sharing.
+> **Unofficial Community Project.** AGY MagicZ is not affiliated with Google, Antigravity, or OpenAI. This repository publishes only source code and local build scripts—no Antigravity executables, `app.asar`, icons, or prebuilt Electron archives are distributed. Build your copy locally from an official Antigravity installation you legitimately obtained, and review applicable Terms of Service before using experimental subscription sharing.
 
 ---
 
@@ -33,7 +33,7 @@ English | [Tiếng Việt](README.vi.md)
 - [Diagnostics & Troubleshooting](#diagnostics--troubleshooting)
 - [Security, Privacy & Account Risk Notes](#security-privacy--account-risk-notes)
 - [Development & Testing](#development--testing)
-- [Attribution & License](#attribution--license)
+- [License](#license)
 
 ---
 
@@ -69,7 +69,7 @@ English | [Tiếng Việt](README.vi.md)
 
 ## Isolation Architecture
 
-AGY MagicZ can be installed and launched **side-by-side** with the official Antigravity app (and even AGY Lab) without overwriting settings or login sessions:
+AGY MagicZ can be installed and launched **side-by-side** with the official Antigravity app without overwriting settings or login sessions:
 
 | Component | Official Antigravity | AGY MagicZ |
 | :--- | :--- | :--- |
@@ -291,7 +291,6 @@ python -m unittest discover -s test -p "test_*.py"
 
 ---
 
-## Attribution & License
+## License
 
-- Built on top of [agy-lab](https://github.com/Fanch-hui/agy-lab) by **Fanch-hui**.
-- Licensed under the **MIT License** — see [LICENSE](LICENSE).
+Licensed under the **MIT License** — see [LICENSE](LICENSE).
