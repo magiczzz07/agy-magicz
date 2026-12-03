@@ -1,0 +1,442 @@
+'use strict';
+
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const http = require('node:http');
+const os = require('node:os');
+const path = require('node:path');
+const zlib = require('node:zlib');
+const { startCloudProxy } = require('../lab/cloud-proxy.cjs');
+const { generate } = require('../lab/provider.cjs');
+const { SlotTable, injectCatalogue, variantsFor } = require('../lab/native-models.cjs');
+const { PLACEHOLDER_SIGNATURE, SignatureStore } = require('../lab/native-signatures.cjs');
+const { createNativeRoute } = require('../lab/native-route.cjs');
+const { PromptStability } = require('../lab/prompt-stability.cjs');
+const { requestFor } = require('../lab/responses.cjs');
+
+const CONNECTION_ID = '0f1e2d3c-4b5a-4968-8776-655443322110';
+const GROUP = 'agy-ext-0f1e2d3c4b5a';
+
+function officialCatalogue() {
+  return {
+    models: { 'gemini-4-neon-low': { displayName: 'Gemini 4 Neon (Low)', model: 'MODEL_PLACEHOLDER_M1200' } },
+    groupedModels: { 'gemini-4-neon': { displayName: 'Gemini 4 Neon' } },
+    agentModelSorts: [{ displayName: 'Recommended', groups: [{ modelIds: ['gemini-4-neon-low'] }] }],
+    defaultAgentModelId: 'gemini-4-neon-low',
+  };
+}
+
+async function listen(server) {
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  return `http://127.0.0.1:${server.address().port}`;
+}
+
+function temporaryDirectory(context) {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-native-route-test-'));
+  context.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  return directory;
+}
+
+test('adds each reasoning effort as a grouped model on an unused placeholder', context => {
+  const file = path.join(temporaryDirectory(context), 'slots.json');
+  const connection = { id: CONNECTION_ID, model: 'o3', baseUrl: 'https://api.example.test/v1' };
+  const { catalogue } = injectCatalogue(officialCatalogue(), [connection], new SlotTable(file));
+  const ids = ['low', 'medium', 'high'].map(effort => `${GROUP}-${effort}`);
+  assert.deepEqual(ids.map(id => catalogue.models[id].model),
+    ['MODEL_PLACEHOLDER_M1201', 'MODEL_PLACEHOLDER_M1202', 'MODEL_PLACEHOLDER_M1203']);
+  assert.equal(catalogue.models[ids[1]].displayName, 'o3 · api.example.test (Medium)');
+  assert.deepEqual(catalogue.groupedModels[GROUP].supportedThinkingLevels.map(level => level.thinkingSuffix),
+    ['low', 'medium', 'high']);
+  assert.deepEqual(catalogue.agentModelSorts[0].groups, [{ modelIds: ['gemini-4-neon-low', ...ids] }]);
+  assert.equal(catalogue.models['gemini-4-neon-low'].model, 'MODEL_PLACEHOLDER_M1200');
+  assert.equal(catalogue.defaultAgentModelId, 'gemini-4-neon-low');
+
+  // Bindings survive a restart, and only a number the official catalogue now uses moves.
+  const later = officialCatalogue();
+  later.models['gemini-new'] = { model: 'MODEL_PLACEHOLDER_M1202' };
+  const again = injectCatalogue(later, [connection], new SlotTable(file)).catalogue;
+  assert.equal(again.models[ids[0]].model, 'MODEL_PLACEHOLDER_M1201');
+  assert.equal(again.models[ids[1]].model, 'MODEL_PLACEHOLDER_M1204');
+  assert.equal(again.models[ids[2]].model, 'MODEL_PLACEHOLDER_M1203');
+  // The host compacts at maxTokens - max(maxOutputTokens, 40000): that is the connection's size.
+  assert.equal(again.models[ids[0]].maxTokens, 512000 + 40000);
+  assert.equal(again.models[ids[0]].maxOutputTokens, 32768);
+
+  const small = injectCatalogue(officialCatalogue(), [{ ...connection, contextTokens: 32000 }], new SlotTable(file)).catalogue;
+  assert.equal(small.models[ids[0]].maxTokens, 32000 + 40000);
+  assert.equal(small.models[ids[0]].maxOutputTokens, 16000);
+
+  const gpt = { ...connection, model: 'gpt-6.2-sol' };
+  const gptIds = variantsFor(gpt).variants.map(variant => variant.id);
+  const gptCatalogue = injectCatalogue(officialCatalogue(), [gpt], new SlotTable(file)).catalogue;
+  assert.equal(gptCatalogue.models[gptIds[0]].maxOutputTokens, 128000);
+  assert.equal(gptCatalogue.models[gptIds[0]].maxTokens, 512000 + 128000);
+});
+
+test('reclaims retired placeholders while preserving live models and the last complete catalogue', context => {
+  const file = path.join(temporaryDirectory(context), 'slots.json');
+  const retired = Array.from({ length: 450 }, (_, i) => ['retired-' + i, 1200 + i]);
+  fs.writeFileSync(file, JSON.stringify(Object.fromEntries([...retired, ['still-active', 1650]])));
+  const table = new SlotTable(file);
+  const expected = { 'new-effort': 1201, 'still-active': 1650 };
+  assert.deepEqual(table.assign(['new-effort', 'still-active'], [1200]), expected);
+  assert.deepEqual(JSON.parse(fs.readFileSync(file)), expected);
+  assert.throws(() => table.assign(['too-many', ...Object.keys(expected)], Array.from({ length: 450 }, (_, i) => 1200 + i)), /Đã dùng hết số hiệu/);
+  assert.deepEqual(JSON.parse(fs.readFileSync(file)), expected);
+  assert.deepEqual(table.assign(Object.keys(expected), [1200]), expected);
+
+  const original = officialCatalogue();
+  assert.deepEqual(injectCatalogue(original, [], new SlotTable(file)).catalogue, original);
+  assert.deepEqual(JSON.parse(fs.readFileSync(file)), {});
+});
+
+test('keeps signatures scoped to the call history, connection and session', context => {
+  const file = path.join(temporaryDirectory(context), 'signatures.json');
+  const scope = { connectionId: 'connection', sessionId: 'session' };
+  let store = new SignatureStore(file);
+  const user = { role: 'user', parts: [{ text: 'Read this file twice.' }] };
+  const call = (id, signature) => ({ functionCall: { id, name: 'read_file', args: { Path: 'a', offset: 0 } }, thoughtSignature: signature });
+  const first = call('first', 'first-state');
+  store.track(scope, [user]).conceal([first]);
+  assert.equal(first.thoughtSignature, PLACEHOLDER_SIGNATURE);
+
+  const firstHistory = { role: 'model', parts: [{ functionCall: { name: 'read_file', args: { offset: 0, Path: 'a' } },
+    thoughtSignature: PLACEHOLDER_SIGNATURE }] };
+  const result = { functionResponse: { name: 'read_file', response: { output: 'sample' } } };
+  const firstTurn = [user, firstHistory, { role: 'model', parts: [result] }];
+  const second = call('second', 'second-state');
+  store.track(scope, structuredClone(firstTurn)).conceal([second]);
+  store = new SignatureStore(file);
+  const history = [...structuredClone(firstTurn), { role: 'model', parts: [{
+    functionCall: { name: 'read_file', args: { Path: 'a', offset: 0 } }, thoughtSignature: PLACEHOLDER_SIGNATURE,
+  }] }, { role: 'user', parts: [result] }];
+  history[2].role = 'user';
+  store.track(scope, history);
+  assert.equal(history[1].parts[0].thoughtSignature, 'first-state');
+  assert.equal(history[3].parts[0].thoughtSignature, 'second-state');
+  assert.doesNotMatch(fs.readFileSync(file, 'utf8'), /Read this file twice|sample/);
+
+  for (const other of [{ ...scope, sessionId: 'other' }, { ...scope, connectionId: 'other' },
+    { connectionId: scope.connectionId }]) {
+    const unrelated = structuredClone(firstTurn);
+    store.track(other, unrelated);
+    assert.equal(unrelated[1].parts[0].thoughtSignature, undefined);
+  }
+});
+
+test('does not guess between regenerated calls or unscoped legacy signatures', context => {
+  const file = path.join(temporaryDirectory(context), 'signatures.json');
+  fs.writeFileSync(file, JSON.stringify([['id:call', 'legacy-state']]));
+  const store = new SignatureStore(file);
+  const scope = { connectionId: 'connection', sessionId: 'session' };
+  const user = { role: 'user', parts: [{ text: 'Read the file.' }] };
+  const createCall = (id, signature) => ({ functionCall: { id, name: 'read_file', args: {} }, thoughtSignature: signature });
+  store.track(scope, [user]).conceal([createCall('first', 'first-state')]);
+  store.track(scope, [user]).conceal([createCall('second', 'second-state')]);
+  const history = [user, { role: 'model', parts: [createCall(undefined, PLACEHOLDER_SIGNATURE)] }];
+  store.track(scope, history);
+  assert.equal(history[1].parts[0].thoughtSignature, undefined);
+  history.push({ role: 'model', parts: [{ functionResponse: { name: 'read_file', response: { output: 'sample' } } }] });
+  const payload = requestFor({ model: 'fixture', wireApi: 'responses' }, { contents: history });
+  assert.equal(payload.input.find(item => item.type === 'function_call').call_id, 'call_history_1');
+  assert.equal(payload.input.find(item => item.type === 'function_call_output').call_id, 'call_history_1');
+
+  const withId = [user, { role: 'model', parts: [createCall('first', PLACEHOLDER_SIGNATURE)] }];
+  store.track(scope, withId);
+  assert.equal(withId[1].parts[0].thoughtSignature, 'first-state');
+  const legacy = [user, { role: 'model', parts: [createCall('call', PLACEHOLDER_SIGNATURE)] }];
+  store.track({ connectionId: 'another', sessionId: 'session' }, legacy);
+  assert.equal(legacy[1].parts[0].thoughtSignature, undefined);
+});
+
+async function nativeFixture(context, providerReplies, siwc = false, stability = undefined) {
+  const google = [];
+  const upstream = http.createServer(async (request, response) => {
+    const chunks = [];
+    for await (const chunk of request) chunks.push(chunk);
+    google.push({ url: request.url, body: Buffer.concat(chunks) });
+    if (request.url.startsWith('/v1internal:fetchAvailableModels')) {
+      response.writeHead(200, { 'content-type': 'application/json', 'content-encoding': 'gzip' });
+      response.end(zlib.gzipSync(JSON.stringify(officialCatalogue())));
+      return;
+    }
+    response.writeHead(200, { 'content-type': 'text/event-stream' });
+    response.end('data: {"response":{"candidates":[{"finishReason":"STOP"}]}}\r\n\r\n');
+  });
+  const provider = [];
+  const providerServer = http.createServer(async (request, response) => {
+    const chunks = [];
+    for await (const chunk of request) chunks.push(chunk);
+    provider.push({ headers: request.headers, payload: JSON.parse(Buffer.concat(chunks)) });
+    const reply = providerReplies[provider.length - 1];
+    if (reply.status) {
+      response.writeHead(reply.status);
+      response.end();
+      return;
+    }
+    response.writeHead(200, { 'content-type': 'text/event-stream' });
+    response.end(reply.events.map(event => `data: ${JSON.stringify(event)}\n\n`).join('') + 'data: [DONE]\n\n');
+  });
+  const origin = await listen(upstream);
+  const providerUrl = await listen(providerServer);
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-native-route-test-'));
+  const connection = siwc ? { id: CONNECTION_ID, model: 'gpt-5.4', baseUrl: 'https://api.openai.com/v1', authType: 'siwc' }
+    : { id: CONNECTION_ID, model: 'local-coder', baseUrl: providerUrl + '/v1' };
+  const connections = [connection];
+  const external = createNativeRoute({
+    listConnections: () => connections,
+    getConnection: siwc ? async (_, signal) => {
+      assert.ok(signal instanceof AbortSignal);
+      await new Promise(resolve => setImmediate(resolve));
+      return { ...connection, apiKey: 'test-oauth-token' };
+    } : () => ({ ...connection, apiKey: 'provider-key' }),
+    generate,
+    slotTable: new SlotTable(path.join(directory, 'slots.json')),
+    signatures: new SignatureStore(path.join(directory, 'signatures.json')),
+    stability,
+  });
+  const proxy = await startCloudProxy({ upstream: origin, inventoryFile: path.join(directory, 'inventory.json'), external });
+  context.after(async () => {
+    await proxy.close();
+    for (const server of [upstream, providerServer]) {
+      server.closeAllConnections();
+      await new Promise(resolve => server.close(resolve));
+    }
+    fs.rmSync(directory, { recursive: true, force: true });
+  });
+  return { proxy, google, provider, providerUrl, connections };
+}
+
+function generation(proxy, envelope) {
+  return fetch(proxy.url + '/v1internal:streamGenerateContent?alt=sse', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', authorization: 'Bearer google-token', 'x-goog-api-client': 'agy' },
+    body: JSON.stringify(envelope),
+  });
+}
+
+function events(text) {
+  return text.split('\r\n\r\n').filter(Boolean).map(event => JSON.parse(event.slice(6)));
+}
+
+test('rejects a cached external model locally after its effort or connection is removed', async context => {
+  const { proxy, connections, google, provider } = await nativeFixture(context, []);
+  connections[0].effortOverride = ['low', 'high'];
+  const catalogue = await (await fetch(proxy.url + '/v1internal:fetchAvailableModels')).json();
+  assert.ok(catalogue.models[GROUP + '-high']);
+
+  const request = { contents: [{ role: 'user', parts: [{ text: 'continue' }] }] };
+  connections[0].effortOverride = ['low'];
+  const disabled = await generation(proxy, { model: GROUP + '-high', request });
+  assert.equal(disabled.status, 400);
+  assert.match((await disabled.json()).error.message, /chọn lại/);
+  connections.pop();
+  const removed = await generation(proxy, { model: GROUP + '-low', request });
+  assert.equal(removed.status, 400);
+  assert.deepEqual(google.map(call => call.url), ['/v1internal:fetchAvailableModels']);
+  assert.equal(provider.length, 0);
+});
+
+test('serves external models natively and keeps Google traffic unchanged', async context => {
+  const { proxy, google, provider, providerUrl } = await nativeFixture(context, [
+    { events: [{ choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: 'call_a', function: { name: 'read_file', arguments: '{"Path":"/w/a.txt"}' } }] } }] },
+      { choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }] }] },
+    { events: [{ choices: [{ index: 0, delta: { content: 'done' }, finish_reason: 'stop' }] },
+      { choices: [], usage: { prompt_tokens: 100, completion_tokens: 2, total_tokens: 102, prompt_tokens_details: { cached_tokens: 80 } } }] },
+    { status: 503 },
+  ]);
+  const catalogue = await (await fetch(proxy.url + '/v1internal:fetchAvailableModels', {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: '{"project":"p"}' })).json();
+  assert.equal(catalogue.models[GROUP].displayName, `local-coder · ${new URL(providerUrl).host}`);
+
+  const tools = [{ functionDeclarations: [{ name: 'read_file', parameters: { type: 'OBJECT', properties: { Path: { type: 'STRING' } } } }] }];
+  const first = await generation(proxy, {
+    project: 'p', model: GROUP, userAgent: 'antigravity', requestType: 'agent',
+    request: { contents: [{ role: 'user', parts: [{ text: 'read a.txt' }] }], tools,
+      sessionId: 'session-1', labels: { cascade_id: 'c' }, systemInstruction: { role: 'user', parts: [{ text: 'You are AGY.' }] } },
+  });
+  assert.equal(first.status, 200);
+  const firstEvents = events(await first.text());
+  const call = firstEvents.at(-1).response.candidates[0].content.parts[0];
+  assert.deepEqual(call.functionCall, { id: 'call_a', name: 'read_file', args: { Path: '/w/a.txt' } });
+  assert.equal(call.thoughtSignature, PLACEHOLDER_SIGNATURE);
+  assert.equal(provider[0].headers.authorization, 'Bearer provider-key');
+  assert.equal(provider[0].headers['x-goog-api-client'], undefined);
+  assert.doesNotMatch(JSON.stringify(provider[0].payload), /google-token|cascade_id|"project"|session-1|prompt_cache_key/);
+  assert.equal(provider[0].payload.messages[0].content, 'You are AGY.');
+  assert.equal(provider[0].payload.tools[0].function.parameters.properties.Path.type, 'string');
+
+  const second = await generation(proxy, {
+    model: GROUP, request: { tools, contents: [
+      { role: 'user', parts: [{ text: 'read a.txt' }] },
+      { role: 'model', parts: [call] },
+      { role: 'user', parts: [{ functionResponse: { id: 'call_a', name: 'read_file', response: { output: 'A' } } }] },
+    ] },
+  });
+  const text = events(await second.text()).flatMap(event => event.response.candidates?.[0]?.content?.parts || [])
+    .map(part => part.text || '').join('');
+  assert.equal(text, 'done');
+  assert.deepEqual(provider[1].payload.messages.at(-1), { role: 'tool', tool_call_id: 'call_a', content: '{"output":"A"}' });
+
+  const failed = await generation(proxy, { model: GROUP, request: { contents: [{ role: 'user', parts: [{ text: 'x' }] }] } });
+  assert.equal(failed.status, 400);
+  assert.match((await failed.json()).error.message, /local-coder.*HTTP 503/);
+
+  const official = JSON.stringify({ model: 'gemini-4-neon-low', request: { contents: [{ role: 'user', parts: [{ text: 'hi' }] }] } });
+  await (await generation(proxy, JSON.parse(official))).text();
+  assert.equal(provider.length, 3);
+  const generations = google.filter(row => row.url.startsWith('/v1internal:streamGenerateContent'));
+  assert.equal(generations.length, 1);
+  assert.equal(generations[0].body.toString(), official);
+  await proxy.close();
+  const rows = Object.fromEntries(proxy.inventory.snapshot().map(row => [row.path, row]));
+  assert.deepEqual(rows['/agy-lab-external/v1internal:streamGenerateContent'].statuses, { 200: 2, 400: 1 });
+  assert.equal(rows['/v1internal:streamGenerateContent'].modelNamesInBody[GROUP], undefined);
+  const externalRow = rows['/agy-lab-external/v1internal:streamGenerateContent'];
+  assert.deepEqual(externalRow.cache, { promptTokens: 100, cachedTokens: 80, hitRate: 0.8 });
+  assert.equal(externalRow.recentCalls.length, 3);
+  assert.equal(externalRow.recentCalls[0].tools, externalRow.recentCalls[1].tools);
+  assert.match(externalRow.recentCalls[0].session, /^[0-9a-f]{8}$/);
+  assert.equal(externalRow.recentCalls[1].session, null);
+  assert.equal(externalRow.recentCalls[0].requestType, 'agent');
+  assert.deepEqual(externalRow.recentCalls.map(call => call.userTurns), [1, 1, 1]);
+  assert.equal(Object.keys(externalRow.systemVariants).length, 2);
+  assert.deepEqual(externalRow.toolVariants[externalRow.recentCalls[0].tools].map(tool => tool.name), ['read_file']);
+  assert.doesNotMatch(JSON.stringify(externalRow), /You are AGY/);
+  assert.notEqual(externalRow.recentCalls[0].system, externalRow.recentCalls[1].system);
+});
+
+
+test('routes SIWC Responses with local reasoning replay and unchanged Google traffic', async context => {
+  const { proxy, google } = await nativeFixture(context, [], true);
+  const upstreamFetch = globalThis.fetch;
+  const sent = [];
+  context.mock.method(globalThis, 'fetch', async (url, options) => {
+    if (String(url) !== 'https://api.openai.com/v1/responses') {
+      assert.equal(new URL(url).hostname, '127.0.0.1');
+      return upstreamFetch(url, options);
+    }
+    sent.push({ payload: JSON.parse(options.body), headers: options.headers });
+    const output = sent.length === 1 ? [
+      { type: 'reasoning', id: 'rs_a', encrypted_content: 'opaque-reasoning', summary: [] },
+      { type: 'function_call', id: 'fc_a', call_id: 'call_a', name: 'read_file', arguments: '{}' },
+    ] : [];
+    return new Response(`data: ${JSON.stringify({ type: 'response.completed', response: { status: 'completed', output } })}\n\n`);
+  });
+  const catalog = await (await fetch(proxy.url + '/v1internal:fetchAvailableModels', { method: 'POST', body: '{}' })).json();
+  const model = `${GROUP}-medium`;
+  assert.equal(catalog.models[model].displayName, 'gpt-5.4 · MagicZ ChatGPT (Medium)');
+  assert.equal(catalog.groupedModels[GROUP].displayName, 'gpt-5.4 · MagicZ ChatGPT');
+  const tools = [{ functionDeclarations: [{ name: 'read_file', parameters: { type: 'OBJECT', properties: {} } }] }];
+  const user = { role: 'user', parts: [{ text: 'Read the sample' }] };
+  const systemInstruction = { parts: [{ text: 'You are AGY.' }] };
+  const first = await generation(proxy, { model, project: 'google-project', request: { sessionId: 's1', tools, systemInstruction, contents: [user] } });
+  assert.equal(first.status, 200);
+  const call = events(await first.text()).flatMap(event => event.response.candidates?.[0]?.content?.parts || []).find(part => part.functionCall);
+  assert.equal(call.functionCall.id, 'call_a');
+  assert.equal(call.thoughtSignature, PLACEHOLDER_SIGNATURE);
+  const second = await generation(proxy, { model, request: { sessionId: 's1', tools, systemInstruction, contents: [user,
+    { role: 'model', parts: [call] },
+    { role: 'model', parts: [{ functionResponse: { id: 'call_a', name: 'read_file', response: { output: 'sample' } } }] },
+  ] } });
+  assert.equal(second.status, 200);
+  await second.text();
+  assert.equal(sent.length, 2);
+  for (const { headers, payload } of sent) {
+    assert.equal(headers.authorization, 'Bearer test-oauth-token');
+    assert.equal(headers['x-goog-api-client'], undefined);
+    assert.equal(payload.instructions, undefined);
+    assert.deepEqual(payload.input[0], { role: 'developer', content: 'You are AGY.' });
+    assert.doesNotMatch(JSON.stringify(payload), /google-token|google-project|"role":"system"/);
+    assert.match(payload.prompt_cache_key, /^agy-lab-[0-9a-f]+$/);
+    assert.equal(payload.prompt_cache_options, undefined);
+  }
+  assert.equal(sent[0].payload.prompt_cache_key, sent[1].payload.prompt_cache_key);
+  assert.match(sent[0].headers['session-id'], /^agy-lab-[0-9a-f]+$/);
+  assert.equal(sent[0].headers['session-id'], sent[1].headers['session-id']);
+  assert.doesNotMatch(sent[0].headers['session-id'], /s1/);
+  assert.ok(sent[1].payload.input.some(item => item.type === 'reasoning' && item.encrypted_content === 'opaque-reasoning'));
+  assert.ok(sent[1].payload.input.some(item => item.type === 'function_call_output' && item.call_id === 'call_a'));
+  const official = { model: 'gemini-4-neon-low', request: { contents: [user] } };
+  await (await generation(proxy, official)).text();
+  assert.equal(google.find(row => row.url.startsWith('/v1internal:streamGenerateContent')).body.toString(), JSON.stringify(official));
+  await proxy.close();
+});
+
+test('replays distinct Responses states for repeated calls after AGY strips their IDs', async context => {
+  const { proxy } = await nativeFixture(context, [], true);
+  const upstreamFetch = globalThis.fetch;
+  const sent = [];
+  context.mock.method(globalThis, 'fetch', async (url, options) => {
+    if (String(url) !== 'https://api.openai.com/v1/responses') return upstreamFetch(url, options);
+    sent.push(JSON.parse(options.body));
+    const number = sent.length;
+    const text = `Reading ${number}.`;
+    const output = number <= 2 ? [
+      { type: 'reasoning', id: `reason_${number}`, encrypted_content: `state_${number}`, summary: [] },
+      { type: 'message', role: 'assistant', content: [{ type: 'output_text', text }] },
+      { type: 'function_call', call_id: `call_${number}`, name: 'read_file', arguments: '{"path":"a.txt"}' },
+    ] : [];
+    const stream = number <= 2 ? [`data: ${JSON.stringify({ type: 'response.output_text.delta', delta: text })}\n\n`] : [];
+    stream.push(`data: ${JSON.stringify({ type: 'response.completed', response: { status: 'completed', output } })}\n\n`);
+    return new Response(stream.join(''));
+  });
+
+  const model = `${GROUP}-medium`;
+  const tools = [{ functionDeclarations: [{ name: 'read_file', parameters: { type: 'OBJECT', properties: {} } }] }];
+  const contents = [{ role: 'user', parts: [{ text: 'Read a.txt twice.' }] }];
+  for (let i = 1; i <= 2; i++) {
+    const response = await generation(proxy, { model, request: { sessionId: 's1', tools, contents } });
+    assert.equal(response.status, 200);
+    const parts = events(await response.text()).flatMap(event => event.response.candidates?.[0]?.content?.parts || []);
+    const call = parts.find(part => part.functionCall);
+    delete call.functionCall.id;
+    contents.push({ role: 'model', parts: parts.filter(part => part.text) }, { role: 'model', parts: [call] },
+      { role: 'model', parts: [{ functionResponse: { name: 'read_file', response: { output: 'sample' } } }] });
+  }
+  const response = await generation(proxy, { model, request: { sessionId: 's1', tools, contents } });
+  assert.equal(response.status, 200);
+  await response.text();
+  assert.deepEqual(sent[2].input.filter(item => item.type === 'function_call').map(item => item.call_id), ['call_1', 'call_2']);
+  assert.deepEqual(sent[2].input.filter(item => item.type === 'function_call_output').map(item => item.call_id), ['call_1', 'call_2']);
+  assert.deepEqual(sent[2].input.filter(item => item.type === 'reasoning').map(item => item.encrypted_content), ['state_1', 'state_2']);
+});
+
+test('keeps third-party prefixes stable and answers calls to tools AGY did not offer', async context => {
+  const { proxy, provider } = await nativeFixture(context, [
+    { events: [{ choices: [{ index: 0, delta: { content: 'ok' }, finish_reason: 'stop' }] }] },
+    { events: [{ choices: [{ index: 0, delta: { content: '先退出。' } }] },
+      { choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: 'call_x', function: { name: 'exit_plan_mode', arguments: '{}' } }] } }] },
+      { choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }] }] },
+    { events: [{ choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: 'call_r', function: { name: 'read_file', arguments: '{}' } }] } }] },
+      { choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }] }] },
+  ], false, new PromptStability());
+  const tool = name => ({ name, parameters: { type: 'OBJECT', properties: {} } });
+  const system = text => ({ role: 'user', parts: [{ text: `You are AGY.\n\nUse tools.\n\n${text}\n\nCite files.\n\nBe brief.` }] });
+  const user = { role: 'user', parts: [{ text: 'plan it' }] };
+  await (await generation(proxy, { model: GROUP, request: { sessionId: 's1', contents: [user],
+    systemInstruction: system('Plan mode is on.'), tools: [{ functionDeclarations: [tool('read_file'), tool('exit_plan_mode')] }] } })).text();
+  const reply = events(await (await generation(proxy, { model: GROUP, request: { sessionId: 's1', contents: [user],
+    systemInstruction: system('Plan mode is off.'), tools: [{ functionDeclarations: [tool('read_file'), tool('enter_plan_mode')] }] } })).text());
+
+  // The second request keeps the first system prompt and tool order, and states the change last.
+  const [first, second, third] = provider.map(row => row.payload);
+  assert.deepEqual(second.messages[0], first.messages[0]);
+  assert.deepEqual(second.tools.map(item => item.function.name), ['read_file', 'exit_plan_mode', 'enter_plan_mode']);
+  assert.equal(second.messages.at(-1).role, 'user');
+  assert.match(second.messages.at(-1).content, /Plan mode is off[\s\S]*do not call them: exit_plan_mode/);
+
+  // The unoffered call is answered locally and the reply continues in the same response.
+  assert.deepEqual(third.messages.slice(-3, -1), [
+    { role: 'assistant', content: '先退出。', tool_calls: [{ id: 'call_x', type: 'function', function: { name: 'exit_plan_mode', arguments: '{}' } }] },
+    { role: 'tool', tool_call_id: 'call_x', content: '{"error":"Tool exit_plan_mode is not available at this step."}' },
+  ]);
+  assert.equal(third.messages.at(-1).role, 'user');
+  const parts = reply.flatMap(event => event.response.candidates?.[0]?.content?.parts || []);
+  assert.deepEqual(parts.filter(part => part.functionCall).map(part => part.functionCall.name), ['read_file']);
+  assert.equal(parts.find(part => part.text)?.text, '先退出。');
+  await proxy.close();
+  const row = proxy.inventory.snapshot().find(item => item.path === '/agy-lab-external/v1internal:streamGenerateContent');
+  assert.equal(row.recentCalls.at(-1).unofferedCalls, 1);
+});

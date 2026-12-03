@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Tài khoản & Kết nối Mô hình</title>
+  <link rel="stylesheet" href="connections.css">
+  <script defer src="connections-ui.js"></script>
+  <script defer src="google-accounts-ui.js"></script>
+  <script defer src="history-ui.js"></script>
+</head>
+<body>
+  <main>
+    <p id="weakStorage" role="alert" hidden>Hiện tại chưa sử dụng kho khóa hệ thống để bảo vệ thông tin xác thực của Lab. Vẫn có thể lưu API Key và thông tin đăng nhập, nhưng bảo vệ cục bộ yếu hơn; nên bật kho khóa hệ thống trước.</p>
+    <section id="googleSection" aria-labelledby="googleTitle" hidden>
+      <h2 id="googleTitle">Tài khoản Google</h2>
+      <div class="card">
+        <ul id="googleAccounts"></ul>
+        <p id="googleEmpty" class="row muted">Sau khi đăng nhập Google ở cửa sổ chính, tài khoản sẽ hiển thị tại đây.</p>
+        <form id="googleImport" class="row" hidden>
+          <input id="googleToken" type="password" autocomplete="off" required placeholder="Refresh Token hoặc JSON đã xuất" aria-label="Refresh Token hoặc JSON đã xuất">
+          <input id="googleImportEmail" type="email" autocomplete="off" placeholder="Email" aria-label="Email Google">
+          <button id="googleImportSubmit" class="primary" type="submit">Nhập</button>
+        </form>
+        <div class="row end">
+          <button id="googleImportOpen" type="button">Nhập Refresh Token</button>
+          <button id="googleAdd" type="button">Thêm tài khoản Google</button>
+        </div>
+      </div>
+    </section>
+
+    <section aria-labelledby="historyTitle">
+      <h2 id="historyTitle">Lịch sử hội thoại</h2>
+      <div class="card">
+        <label class="row field">Với Antigravity gốc
+          <select id="historyMode">
+            <option value="separate">Độc lập</option>
+            <option value="shared">Đồng bộ</option>
+          </select>
+        </label>
+      </div>
+      <p class="note" id="historyNote"></p>
+    </section>
+
+    <section aria-labelledby="saved">
+      <h2 id="saved">Mô hình đã thêm</h2>
+      <div class="card">
+        <ul id="list"></ul>
+        <p id="empty" class="row muted">Chưa có mô hình nào được thêm.</p>
+      </div>
+    </section>
+
+    <section aria-labelledby="subscriptionTitle">
+      <h2 id="subscriptionTitle">MagicZ ChatGPT</h2>
+      <div class="card">
+        <ul id="siwcAccounts"></ul>
+        <p id="siwcEmpty" class="row muted">Chưa đăng nhập tài khoản ChatGPT nào.</p>
+        <div class="row end">
+          <button id="siwcCancel" type="button" hidden>Hủy đăng nhập</button>
+          <button id="siwcModels" type="button" disabled>Lấy mô hình MagicZ ChatGPT</button>
+          <button id="siwcAdd" type="button">Đăng nhập với ChatGPT</button>
+        </div>
+      </div>
+    </section>
+
+    <form id="form" aria-labelledby="addTitle">
+      <h2 id="addTitle">Thêm mô hình</h2>
+      <div class="card">
+        <label class="row field">URL gốc API<input id="baseUrl" type="url" required placeholder="http://127.0.0.1:1234/v1"></label>
+        <label class="row field">API Key<input id="apiKey" type="password" autocomplete="off" placeholder="Có thể để trống với mô hình cục bộ"></label>
+        <div class="row end">
+          <button id="newSource" type="button" hidden>Dùng dịch vụ mới</button>
+          <button id="fetchModels" type="button">Lấy danh sách mô hình</button>
+        </div>
+      </div>
+
+      <div class="card picker" id="picker" hidden>
+        <div class="row picker-head">
+          <label class="check"><input id="selectAll" type="checkbox">Chọn tất cả</label>
+          <input id="filter" type="search" placeholder="Tìm mô hình" aria-label="Tìm mô hình">
+        </div>
+        <div id="models" role="group" aria-label="Mô hình có thể thêm"></div>
+        <div class="row picker-foot">
+          <span id="modelCount" class="grow muted"></span>
+          <button id="save" class="primary" type="submit" disabled>Thêm mô hình đã chọn</button>
+        </div>
+      </div>
+    </form>
+
+    <p role="status" id="status"></p>
+    <p class="note">Kết nối API Key do nhà cung cấp tính phí, kết nối ChatGPT dùng chung hạn mức MagicZ ChatGPT của tài khoản hiện tại. Kiểm tra công cụ chỉ đọc văn bản mẫu tạm thời.</p>
+  </main>
+</body>
+</html>

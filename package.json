@@ -1,0 +1,16 @@
+{
+  "name": "agy-magicz",
+  "version": "0.7.1",
+  "private": true,
+  "description": "AGY MagicZ — isolated Antigravity harness with Vietnamese UI, native third-party OpenAI-compatible models, MagicZ ChatGPT, and multi-account switching.",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.cjs"
+  },
+  "devDependencies": {
+    "@electron/asar": "^4.0.0"
+  }
+}
